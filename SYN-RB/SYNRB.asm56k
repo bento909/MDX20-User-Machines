@@ -1,0 +1,2066 @@
+; SYN-RB -- a compounding-ratio bounce-arp synth voice. Not an NFX/
+; neighbour-capture effect -- an original synth voice, same category as
+; the shelved SYN-PX, whose oscillator/LFSR idioms this reuses directly.
+; See BRIEF.md/DESIGN.md for the full derivation and discussion trail.
+;
+; STATUS: first implementation pass, NOT YET ASSEMBLED/CERTIFIED/
+; HARDWARE-TESTED as of writing this header. Every idiom below is
+; either (a) copied near-verbatim from an already-proven machine in
+; this project (flagged "REUSED" in comments) or (b) newly derived this
+; session for SYN-RB's own new mechanics (flagged "NEW" in comments) --
+; category (b) code has NOT been validated beyond careful manual
+; derivation and should not be trusted as hardware-correct until it has
+; actually been through this project's own assembler, certifier, and
+; ideally real listening. Two real design bugs were caught and fixed
+; during this derivation (a frozen-fraction phase bug, and a HOP_REMAIN
+; reload-timing bug) -- a sign that careful re-reading before trusting
+; this kind of code is not optional.
+;
+; Technique provenance:
+;   - oscillator phase-accumulator idiom, Galois LFSR (taps $c20001,
+;     seed $5a5a5a): REUSED from Shelved/SYN-PX, SYNPX.asm56k.
+;   - PROB's bipolar pick-between-two-options formula: same shape as
+;     NFX-BO's RVRS ("p=(1-knob)/2"), re-derived here (NFXBO.asm56k not
+;     open this session -- re-verify against it before trusting the
+;     exact constant/shift once both files are side by side).
+;   - table interpolation addressing ("lua (rN)+nN,rX" then postinc
+;     reads of adjacent entries): REUSED from Shelved/NUW-PT,
+;     NUWPT.asm56k's SPED_TABLE lookup.
+;   - the 5-instruction linear-interpolation idiom (sub/tfr/mac):
+;     REUSED from the real stock SYN-LA machine, confirmed via
+;     disassembly this project (see DESIGN.md Sec 6).
+;   - "r_k pairs only with n_k" addressing-register constraint: per
+;     GOLD_STANDARD.md's own confirmed finding from NUW-PT's build.
+;
+; Persistent state (Y, relative to r6):
+;   Y+1  BASE   pitch        -- starting frequency every trig
+;   Y+2  RAT1   unipolar_q23 -- candidate bounce ratio A (13-entry table)
+;   Y+3  RAT2   unipolar_q23 -- candidate bounce ratio B (7-entry table)
+;   Y+4  PROB   bipolar_q23  -- which ratio each hop uses (RVRS-style)
+;   Y+5  ARPG   unipolar_q23 -- UN-USED/SHELVED, 2026-12-10 (user
+;              request: "we have an envelope per track outside the
+;              machine" -- ARPG's own per-hop GAIN_RUN decay was
+;              redundant with the Machinedrum's own AHD). Declared in
+;              SYNRB.json, no longer read anywhere.
+;   Y+6  ARAT   unipolar_q23 -- hop period, indexes an 8-entry block-count table
+;   Y+7  WAVE   unipolar_q23 -- UN-SHELVED, 2026-12-10 (see "Un-
+;              shelving WAVE" below): picks which harmonic ratio (2..9,
+;              an 8-entry curated table) a SECOND rotation runs at, and
+;              how strongly it's blended into the output -- "ellipse/
+;              loop" waveshape morphing, Lissajous-style, not the
+;              originally-planned wavetable scan (that mechanism never
+;              got built; this is a different approach entirely).
+;   Y+8  ENVC   unipolar_q23 -- per-hop envelope character (NEW,
+;              2026-11-12, finally filling the slot left open since
+;              BRIEF.md: 0=flat/no envelope, 0-63=progressively more
+;              decay, 64-127=progressively more attack+decay). See
+;              "ENV_PHASE/envelope" sections in RENDER.
+;   Y+9  OSC_X     RECURSIVE OSCILLATOR, 2026-11-14 (replaces the old
+;                   PHASE_HI/table-read design entirely -- see "The
+;                   oscillator: recursive rotation, not a wavetable"
+;                   below for the full rationale). Quadrature state:
+;                   each sample, (OSC_X,OSC_Y) rotates by (COS_THETA,
+;                   SIN_THETA). OSC_Y is read out as the audio sample.
+;   Y+10 OSC_Y     See OSC_X above.
+;   Y+11 CUR_FREQ  RENAMED from CUR_STEP, 2026-11-14, same slot. No
+;                   longer a wavetable phase-step -- now a plain
+;                   "cycles per sample" Q23 fraction (CUR_FREQ =
+;                   freq_Hz / sample_rate), multiplied by the hop's
+;                   chosen ratio each hop exactly as CUR_STEP was,
+;                   folded down an octave if it would ever reach/pass
+;                   Nyquist (0.5) -- see SYNRB_HOP_APPLY. No floor-fold
+;                   at the low end at all, by explicit user request
+;                   ("should allow subsonic frequencies") -- only a
+;                   structural non-zero guard remains at TRIG.
+;   Y+12 HOP_COUNT  hops completed so far this trig (0/1/2, or more with
+;                   the ARPG redesign -- see RENDER's own ARPG section)
+;   Y+13 HOP_REMAIN countdown, in RENDER blocks, to the next hop attempt
+;   Y+14 RNG_STATE  24-bit LFSR state, seeded nonzero at INIT
+;   Y+15 ENV_PHASE  0..~$7fffff, how far through the current ARAT
+;                   segment we are (0 at each TRIG/hop, accumulates via
+;                   ARAT_RECIP_TABLE each block) -- drives the ENVC
+;                   envelope shape, see RENDER.
+;   Y+16 GAIN_RUN   Reset to full ($7fffff) at each TRIG. ARPG's own
+;                   per-hop compounding decay was REMOVED 2026-12-10
+;                   (redundant with the Machinedrum's own per-track
+;                   AHD envelope) -- GAIN_RUN now simply stays at full
+;                   scale for the whole chain, never decaying.
+;   Y+17 COS_THETA  REPURPOSED, 2026-11-14 (was the retired Shepard-tone
+;                   OCT_PHASE, unused since 2026-11-13). The rotation
+;                   coefficient for the CURRENT CUR_FREQ -- recomputed
+;                   by COMPUTE_THETA at TRIG and at every actual hop,
+;                   held constant otherwise (including across whole
+;                   RENDER blocks between hops).
+;   Y+18 SIN_THETA  REPURPOSED, 2026-11-14 (was the retired PHASE2_HI).
+;                   See COS_THETA above.
+;   Y+19 THETA_IN   NEW, 2026-12-10 ("Un-shelving WAVE" below):
+;                   scratch input to the now-generic COMPUTE_THETA --
+;                   same generalization SYN-ST already proved for its
+;                   own Shepard-tone shadow voice, reused here.
+;   Y+20 THETA_OUT_COS  Scratch output from COMPUTE_THETA -- the caller
+;                   (SYNRB_REFRESH_VOICES) copies this into whichever
+;                   voice's own COS_THETA it just asked for.
+;   Y+21 THETA_OUT_SIN  See THETA_OUT_COS above.
+;   Y+22 OSC2_X     The SECOND ("WAVE") voice's own quadrature state --
+;                   same recursive-rotation math as OSC_X/OSC_Y, at a
+;                   WAVE-selected harmonic ratio of CUR_FREQ instead of
+;                   CUR_FREQ itself.
+;   Y+23 OSC2_Y     See OSC2_X above.
+;   Y+24 COS_THETA2  The second voice's own rotation coefficient.
+;   Y+25 SIN_THETA2  See COS_THETA2 above.
+;
+; The oscillator: recursive rotation, not a wavetable (2026-11-14)
+; ------------------------------------------------------------------
+; REPLACES the original 32-entry-wavetable-plus-linear-interpolation
+; design entirely, after a real user question ("can't the waves be
+; represented with maths rather than samples?") turned out to have a
+; genuinely better answer than "no, tables are how this works": a
+; 32-sample table fundamentally cannot represent anything near the top
+; of human hearing without severe aliasing (confirmed this same day --
+; BASE's old table-based design topped out clean around 3-4kHz at
+; best), and the earlier BASE recalibration work was explicitly
+; constrained by that ceiling. A classic DSP technique removes the
+; ceiling entirely: a COUPLED-FORM (quadrature) recursive oscillator.
+; Each sample, (OSC_X,OSC_Y) is rotated by a fixed angle theta:
+;     new_x = x*cos(theta) - y*sin(theta)
+;     new_y = x*sin(theta) + y*cos(theta)
+; This generates a mathematically EXACT sine wave -- no table read, no
+; interpolation error, no aliasing from sparse samples -- limited only
+; by Nyquist (a hard physical limit, not a design choice) and ordinary
+; fixed-point rounding. cos(theta)/sin(theta) are computed ONCE PER HOP
+; (not per sample, see COMPUTE_THETA below), so the per-sample cost is
+; just 4 multiplies + 2 add/subtracts -- cheaper than the old table-
+; read-and-interpolate path, not more expensive.
+;
+; COMPUTE_THETA derives (cos,sin) from CUR_FREQ via a 64-entry COS_TABLE
+; /SIN_TABLE (covering theta = 0..pi in 64 steps, i.e. CUR_FREQ 0..0.5,
+; the full range up to Nyquist) PLUS an exact small-angle correction for
+; the residual angle between table steps -- NOT linear interpolation of
+; the table entries themselves. This distinction matters and was
+; verified by direct simulation before writing any of this: naively
+; LERPing between two table (cos,sin) pairs cuts the chord of the unit
+; circle, landing slightly INSIDE it -- cos^2+sin^2 slightly under 1 --
+; and because that slightly-under-1 pair is then used as a ROTATION
+; MATRIX applied 32000 times/second, the error compounds exponentially:
+; a from-scratch simulation of the naive LERP approach showed audible
+; amplitude already cut in HALF within just 100ms at some frequencies,
+; decaying to silence within a second -- a real, severe bug that would
+; have shipped if not caught by simulating the exact fixed-point
+; arithmetic before writing real asm (this file's own established
+; practice this session). The fix: given the residual angle dtheta is
+; always tiny (at most one table step, 2*pi/128 =~ 0.049 rad), its own
+; cos/sin are well approximated by a short Taylor series --
+; cd = 1 - dtheta^2/2, sd = dtheta (the cubic term in sd, dtheta^3/6, is
+; small enough to drop entirely -- verified by the same simulation to
+; make no measurable difference, and avoids needing a /6 this DSP has
+; no cheap way to do) -- then combined via the EXACT trig angle-
+; addition identity, not interpolation:
+;     cos(theta0+dtheta) = cos(theta0)*cd - sin(theta0)*sd
+;     sin(theta0+dtheta) = sin(theta0)*cd + cos(theta0)*sd
+; This keeps cos^2+sin^2 within ~1e-7 of exactly 1 at every frequency
+; tested, confirmed by a register-level bit-exact Python simulation of
+; this EXACT instruction sequence (not just the algebra) before this
+; was ever typed into real asm: worst-case amplitude drift over a full
+; second of continuous tone, at any frequency from 34Hz to 11.25kHz, is
+; under 1% -- inaudible for any realistic drum-voice note length, and
+; the ONLY quantization loss left is the ordinary per-sample mpy
+; rounding every other machine in this project already lives with.
+;
+; Table-read bug this ALSO caught, same session: Q23 cannot represent
+; +1.0 exactly (max is $7fffff) -- a naive cos(0)=1.0 stored via plain
+; round-to-nearest overflows the sign bit, becoming $800000 = EXACTLY
+; -1.0 on readback. Caught by the same simulation (a dead-wrong 34Hz
+; test showing ~16kHz output -- the oscillator was silently rotating by
+; theta=pi instead of theta=0) before it ever reached real asm; COS_TABLE's
+; own generation clamps to $7fffff instead.
+;
+; BASE's own CUR_FREQ derivation (TRIG): CUR_FREQ = (PITCH_raw *
+; BASE_SCALE_M) >> 23, then << 3 (an extra compensating left-shift,
+; "asl a" x3) -- NOT a single-constant Q23 multiply the way the old
+; CUR_STEP_MAX was. A single constant doesn't work here: the real
+; scale factor needed (so BASE's own dial-centre, raw=64, lands on
+; 632.46Hz -- the geometric centre of human hearing, 20Hz to 20kHz,
+; per direct user request) is only ~6.5e-7, which as a lone Q23 integer
+; rounds to "5" -- confirmed by direct calculation to UNDERFLOW TO ZERO
+; across BASE's entire raw 0-127 range when used alone (538240*5 never
+; even reaches 2^23). The shift-then-constant decomposition recovers
+; full precision: BASE_SCALE_M (~0.497 in Q23, a well-resolved
+; constant) handles the bulk of the scale, the compensating <<3
+; recovers the rest. RECALIBRATED 2026-12-10 (was ~0.685, tuned against
+; an assumed 32kHz sample rate that GOTCHAS.md later confirmed wrong --
+; the real hardware rate, per the MDS spec's own pitch-transform text,
+; is 44.1kHz): CUR_FREQ is cycles/sample, so hitting the SAME intended
+; absolute Hz targets on the real, faster clock needs a smaller
+; cycles/sample value -- BASE_SCALE_M scaled by exactly 32000/44100 to
+; compensate, preserving every target below unchanged. Verified by
+; direct calculation across the whole raw range (not assumed): raw=0 ->
+; ~34Hz (deliberately left just above, not below, 20Hz -- see the note
+; on "just outside" the audible range in DESIGN.md for why landing here
+; rather than literally subsonic was the chosen tradeoff), raw=64 ->
+; 632.46Hz (centre, the geometric centre of human hearing, exact to
+; within rounding), raw=127 -> ~11.25kHz, all now correct at the real
+; 44.1kHz rate instead of the old wrongly-assumed 32kHz -- comfortable
+; headroom, no clamp needed at TRIG at all since this never approaches
+; the ceiling SYNRB_HOP_APPLY's own fold logic polices.
+;
+; Sec 3 history note (SUPERSEDED by the above, kept for context): SYN-
+; PX's own step was double-precision because its 32768-entry table
+; needed fine sub-index precision; this file's old 32-entry table used
+; a single-precision step instead, "adequate for that size" -- all now
+; moot, there is no table-indexing step at all any more.
+;
+; This toolchain's own dialect has no symbolic memory-aliasing
+; directive -- inline literal y:(r6+$N) addresses throughout, matching
+; every other machine in this project's own established style.
+
+RAT1_TABLE:
+; 13 entries, HALF_RATIO = ratio/2 (Q23) -- RENDER compensates with a
+; single left-shift after the multiply (see SYNRB_HOP_APPLY). Values
+; and derivation: BRIEF.md "The ratio table".
+.dc $300000 ; 3/4  = 0.750000 (half=0.375000)
+.dc $333333 ; 4/5  = 0.800000 (half=0.400000)
+.dc $355555 ; 5/6  = 0.833333 (half=0.416667)
+.dc $36DB6E ; 6/7  = 0.857143 (half=0.428571)
+.dc $38E38E ; 8/9  = 0.888889 (half=0.444444)
+.dc $3B13B1 ; 12/13= 0.923077 (half=0.461538)
+.dc $400000 ; 1/1  = 1.000000 (half=0.500000)
+.dc $455555 ; 13/12= 1.083333 (half=0.541667)
+.dc $480000 ; 9/8  = 1.125000 (half=0.562500)
+.dc $4AAAAB ; 7/6  = 1.166667 (half=0.583333)
+.dc $4CCCCD ; 6/5  = 1.200000 (half=0.600000)
+.dc $500000 ; 5/4  = 1.250000 (half=0.625000)
+.dc $555555 ; 4/3  = 1.333333 (half=0.666667)
+
+RAT2_TABLE:
+; 7 entries, same HALF_RATIO convention, deliberately exotic (7-/11-/19-limit).
+.dc $2DB6DB ; 5/7  = 0.714286 (half=0.357143)
+.dc $2E8BA3 ; 8/11 = 0.727273 (half=0.363636)
+.dc $35E50D ; 16/19= 0.842105 (half=0.421053)
+.dc $400000 ; 1/1  = 1.000000 (half=0.500000)
+.dc $4C0000 ; 19/16= 1.187500 (half=0.593750)
+.dc $580000 ; 11/8 = 1.375000 (half=0.687500)
+.dc $59999A ; 7/5  = 1.400000 (half=0.700000)
+
+; RAT1_TABLE/RAT2_TABLE above are ACTIVE AGAIN (Shepard-tone rewrite
+; REVERTED, 2026-11-13) -- SYNRB_HOP_APPLY reads these (multiplicative
+; ratio) rather than RAT1_LOG_TABLE/RAT2_LOG_TABLE below. The index
+; tables (RAT1_IDX_TABLE/RAT2_IDX_TABLE) and their raw->index mapping
+; are unchanged either way.
+;
+; RAT1_LOG_TABLE/RAT2_LOG_TABLE below are now UNUSED -- left in place
+; rather than deleted, same discipline as the shelved WAVETABLE, for
+; whenever Shepard tones get rebuilt as their OWN dedicated machine
+; (per the user's plan, see DESIGN.md's Current State) -- that future
+; machine can lift this table and POW2_TABLE below wholesale rather
+; than re-deriving them.
+
+RAT1_LOG_TABLE: ; 13 entries, log2(ratio) in Q23 (signed, +/-1 octave
+; max) -- precomputed offline (python), same index order as RAT1_TABLE.
+.dc $CAE00D ; log2(3/4)   = -0.415037
+.dc $D6CB0F ; log2(4/5)   = -0.321928
+.dc $DE54E3 ; log2(5/6)   = -0.263034
+.dc $E388A5 ; log2(6/7)   = -0.222392
+.dc $EA3FE6 ; log2(8/9)   = -0.169925
+.dc $F1380B ; log2(12/13) = -0.115477
+.dc $000000 ; log2(1/1)   =  0.000000
+.dc $0EC7F5 ; log2(13/12) = +0.115477
+.dc $15C01A ; log2(9/8)   = +0.169925
+.dc $1C775B ; log2(7/6)   = +0.222392
+.dc $21AB1D ; log2(6/5)   = +0.263034
+.dc $2934F1 ; log2(5/4)   = +0.321928
+.dc $351FF3 ; log2(4/3)   = +0.415037
+
+RAT2_LOG_TABLE: ; 7 entries, same convention, same index order as RAT2_TABLE.
+.dc $C1DD89 ; log2(5/7)   = -0.485427
+.dc $C53158 ; log2(8/11)  = -0.459432
+.dc $E043E9 ; log2(16/19) = -0.247928
+.dc $000000 ; log2(1/1)   =  0.000000
+.dc $1FBC17 ; log2(19/16) = +0.247928
+.dc $3ACEA8 ; log2(11/8)  = +0.459432
+.dc $3E2277 ; log2(7/5)   = +0.485427
+
+POW2_TABLE: ; 32 entries, HALF_SCALE: 2^(i/32)/2 (Q23) -- RENDER
+; compensates with an "asl" after the multiply, same HALF_* convention
+; as RAT1_TABLE/RAT2_TABLE's own storage (2^x ranges 1.0..~2.0, which
+; overflows Q23's representable range directly; storing half of it and
+; compensating keeps every multiply operand safely inside [0,1)).
+; OCT_PHASE's top 5 bits select the entry; precomputed offline (python).
+.dc $400000 ; i=0  2^0.0000=1.0000
+.dc $4166C3 ; i=1  2^0.0312=1.0219
+.dc $42D562 ; i=2  2^0.0625=1.0443
+.dc $444C07 ; i=3  2^0.0938=1.0671
+.dc $45CAE1 ; i=4  2^0.1250=1.0905
+.dc $47521D ; i=5  2^0.1562=1.1144
+.dc $48E1EA ; i=6  2^0.1875=1.1388
+.dc $4A7A78 ; i=7  2^0.2188=1.1637
+.dc $4C1BF8 ; i=8  2^0.2500=1.1892
+.dc $4DC69D ; i=9  2^0.2812=1.2152
+.dc $4F7A99 ; i=10 2^0.3125=1.2419
+.dc $513822 ; i=11 2^0.3438=1.2691
+.dc $52FF6B ; i=12 2^0.3750=1.2968
+.dc $54D0AD ; i=13 2^0.4062=1.3252
+.dc $56AC1F ; i=14 2^0.4375=1.3543
+.dc $5891FB ; i=15 2^0.4688=1.3839
+.dc $5A827A ; i=16 2^0.5000=1.4142
+.dc $5C7DD8 ; i=17 2^0.5312=1.4452
+.dc $5E8452 ; i=18 2^0.5625=1.4768
+.dc $609626 ; i=19 2^0.5938=1.5092
+.dc $62B395 ; i=20 2^0.6250=1.5422
+.dc $64DCDF ; i=21 2^0.6562=1.5760
+.dc $671246 ; i=22 2^0.6875=1.6105
+.dc $69540F ; i=23 2^0.7188=1.6458
+.dc $6BA27E ; i=24 2^0.7500=1.6818
+.dc $6DFDDC ; i=25 2^0.7812=1.7186
+.dc $70666F ; i=26 2^0.8125=1.7563
+.dc $72DC83 ; i=27 2^0.8438=1.7947
+.dc $756063 ; i=28 2^0.8750=1.8340
+.dc $77F25D ; i=29 2^0.9062=1.8742
+.dc $7A92BF ; i=30 2^0.9375=1.9152
+.dc $7D41D9 ; i=31 2^0.9688=1.9571
+
+RAT1_IDX_TABLE: ; 128 entries, raw -> RAT1 table index (unison at raw=64)
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000007
+.dc $000007
+.dc $000007
+.dc $000007
+.dc $000007
+.dc $000007
+.dc $000007
+.dc $000007
+.dc $000007
+.dc $000007
+.dc $000008
+.dc $000008
+.dc $000008
+.dc $000008
+.dc $000008
+.dc $000008
+.dc $000008
+.dc $000008
+.dc $000008
+.dc $000008
+.dc $000008
+.dc $000009
+.dc $000009
+.dc $000009
+.dc $000009
+.dc $000009
+.dc $000009
+.dc $000009
+.dc $000009
+.dc $000009
+.dc $000009
+.dc $00000A
+.dc $00000A
+.dc $00000A
+.dc $00000A
+.dc $00000A
+.dc $00000A
+.dc $00000A
+.dc $00000A
+.dc $00000A
+.dc $00000A
+.dc $00000A
+.dc $00000B
+.dc $00000B
+.dc $00000B
+.dc $00000B
+.dc $00000B
+.dc $00000B
+.dc $00000B
+.dc $00000B
+.dc $00000B
+.dc $00000B
+.dc $00000C
+.dc $00000C
+.dc $00000C
+.dc $00000C
+.dc $00000C
+.dc $00000C
+
+RAT2_IDX_TABLE: ; 128 entries, raw -> RAT2 table index (unison at raw=64)
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000000
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000001
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000002
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000003
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000004
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000005
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+.dc $000006
+
+ARAT_TABLE:
+; 8 entries, plain integer RENDER-block counts (NOT Q23) -- power-of-two
+; periods per BRIEF.md's cycle-cost precedent (NUW-TS/NUW-PT).
+; REAL BUG, found via direct user listening test (2026-11-11: "a
+; moderate ARAT is not giving a moderately rated arpeggio"). One
+; RENDER block = 32 samples; at the real 44.1kHz hardware rate that's
+; ~0.73ms/block (the ~1ms/block figure in this note's original write-up
+; assumed a 32kHz rate GOTCHAS.md later confirmed wrong -- doesn't
+; change which table entries exist, only the real-world ms each one
+; corresponds to, corrected throughout this table 2026-12-10) -- so the
+; ORIGINAL table (1,2,4,8,16,32,64,128 blocks) spanned only ~0.7-93ms.
+; Musically distinct hops
+; need roughly 30ms+ to be perceived as separate notes rather than a
+; blur, so the bottom ~70% of the knob's range landed entirely in
+; "too fast to hear as an arpeggio" territory, with only the very top
+; doing anything musically useful -- exactly the reported symptom.
+; Rescaled the whole table x16 (same shape, same power-of-two cycle-
+; cost precedent, just shifted into the range that actually matters):
+; now spans ~16ms to ~2048ms (2 seconds) AT THE 32kHz RATE ASSUMED AT
+; THE TIME -- real-world ms corrected below (2026-12-10) to the real
+; 44.1kHz hardware rate: ~11.6ms to ~1486ms (~1.49s). Table shape/block
+; counts themselves are unaffected, only the ms each one corresponds to.
+; REVERSED (user request, 2026-11-11: "reverse the knob") -- entries
+; now DESCEND (slowest first), so raw=0 (knob left) is slowest and
+; raw=127 (knob right) is fastest, matching the usual "rate knob"
+; convention (turn up = faster) instead of the original ascending
+; order (turn up = slower).
+.dc $000800  ; 2048 blocks (~1486ms at real 44.1kHz) -- raw=0, slowest
+.dc $000400  ; 1024 blocks (~743.0ms at real 44.1kHz)
+.dc $000200  ; 512 blocks  (~371.5ms at real 44.1kHz)
+.dc $000100  ; 256 blocks  (~185.8ms at real 44.1kHz)
+.dc $000080  ; 128 blocks  (~92.9ms at real 44.1kHz)
+.dc $000040  ; 64 blocks   (~46.4ms at real 44.1kHz)
+.dc $000020  ; 32 blocks   (~23.2ms at real 44.1kHz)
+.dc $000010  ; 16 blocks   (~11.6ms at real 44.1kHz) -- raw=127, fastest
+
+ARAT_RECIP_TABLE:
+; 8 entries, Q23 reciprocals of ARAT_TABLE's own periods (SAME order),
+; used to accumulate ENV_PHASE smoothly from 0 toward ~1.0 over one
+; ARAT period, one block at a time, with NO runtime division (this DSP
+; has no divide hardware) -- same "precomputed reciprocal" idiom as
+; NUW-G8's own GRAN_RECIP_TABLE. Clean powers of two since the periods
+; themselves are: 2^23/period.
+.dc $001000  ; 1/2048
+.dc $002000  ; 1/1024
+.dc $004000  ; 1/512
+.dc $008000  ; 1/256
+.dc $010000  ; 1/128
+.dc $020000  ; 1/64
+.dc $040000  ; 1/32
+.dc $080000  ; 1/16
+
+FRAME_OFFSET_TABLE:
+; 8 entries, plain integer word-offsets into WAVETABLE (frame_idx*33,
+; precomputed -- NOT Q23). Replaces a 5x "asl a" shift-chain multiply
+; that was never independently verified beyond assembling cleanly (see
+; the real-hardware bug this fixed, noted at its own use site below).
+.dc $000000  ; 0*33
+.dc $000021  ; 1*33 = 33
+.dc $000042  ; 2*33 = 66
+.dc $000063  ; 3*33 = 99
+.dc $000084  ; 4*33 = 132
+.dc $0000A5  ; 5*33 = 165
+.dc $0000C6  ; 6*33 = 198
+.dc $0000E7  ; 7*33 = 231
+
+WAVETABLE:
+; 8 frames x 33 words (32 samples + 1 wrap word), Q23. Generated
+; offline (see DESIGN.md Sec 6.1) -- sine -> brighter/noisier sweep.
+; Frame 0 (SINE)
+.dc $000000
+.dc $167973
+.dc $2C15CB
+.dc $40006F
+.dc $51756D
+.dc $5FC909
+.dc $6A6E51
+.dc $70FC89
+.dc $733333
+.dc $70FC89
+.dc $6A6E51
+.dc $5FC909
+.dc $51756D
+.dc $40006F
+.dc $2C15CB
+.dc $167973
+.dc $000000
+.dc $E9868D
+.dc $D3EA35
+.dc $BFFF91
+.dc $AE8A93
+.dc $A036F7
+.dc $9591AF
+.dc $8F0377
+.dc $8CCCCD
+.dc $8F0377
+.dc $9591AF
+.dc $A036F7
+.dc $AE8A93
+.dc $BFFF91
+.dc $D3EA35
+.dc $E9868D
+.dc $000000
+; Frame 1 (SINE2)
+.dc $000000
+.dc $1E6EB6
+.dc $3A8E49
+.dc $5252B6
+.dc $642CE8
+.dc $6F3337
+.dc $733333
+.dc $70AAC7
+.dc $68AA32
+.dc $5CA3EE
+.dc $4E3205
+.dc $3ED9E8
+.dc $2FD7CF
+.dc $21F968
+.dc $158D1B
+.dc $0A67DD
+.dc $000000
+.dc $F59823
+.dc $EA72E5
+.dc $DE0698
+.dc $D02831
+.dc $C12618
+.dc $B1CDFB
+.dc $A35C12
+.dc $9755CE
+.dc $8F5539
+.dc $8CCCCD
+.dc $90CCC9
+.dc $9BD318
+.dc $ADAD4A
+.dc $C571B7
+.dc $E1914A
+.dc $000000
+; Frame 2 (TRI)
+.dc $000000
+.dc $0EEAA0
+.dc $1D7BC5
+.dc $2CBDAD
+.dc $3AFB32
+.dc $4A8DE1
+.dc $587527
+.dc $6890DF
+.dc $733333
+.dc $6890DF
+.dc $587527
+.dc $4A8DE1
+.dc $3AFB32
+.dc $2CBDAD
+.dc $1D7BC5
+.dc $0EEAA0
+.dc $000000
+.dc $F11560
+.dc $E2843B
+.dc $D34253
+.dc $C504CE
+.dc $B5721F
+.dc $A78AD9
+.dc $976F21
+.dc $8CCCCD
+.dc $976F21
+.dc $A78AD9
+.dc $B5721F
+.dc $C504CE
+.dc $D34253
+.dc $E2843B
+.dc $F11560
+.dc $000000
+; Frame 3 (TRIBOOST)
+.dc $000000
+.dc $204590
+.dc $35F1AF
+.dc $3F68D8
+.dc $411903
+.dc $46E562
+.dc $52B5CB
+.dc $662E09
+.dc $733333
+.dc $662E09
+.dc $52B5CB
+.dc $46E562
+.dc $411903
+.dc $3F68D8
+.dc $35F1AF
+.dc $204590
+.dc $000000
+.dc $DFBA70
+.dc $CA0E51
+.dc $C09728
+.dc $BEE6FD
+.dc $B91A9E
+.dc $AD4A35
+.dc $99D1F7
+.dc $8CCCCD
+.dc $99D1F7
+.dc $AD4A35
+.dc $B91A9E
+.dc $BEE6FD
+.dc $C09728
+.dc $CA0E51
+.dc $DFBA70
+.dc $000000
+; Frame 4 (SAW)
+.dc $000000
+.dc $733333
+.dc $5E96DC
+.dc $52B438
+.dc $5813C3
+.dc $4518DE
+.dc $463BA1
+.dc $3D97E8
+.dc $335574
+.dc $32F78C
+.dc $25F066
+.dc $22B60C
+.dc $1C47DB
+.dc $11C414
+.dc $104C51
+.dc $05068D
+.dc $000000
+.dc $FAF973
+.dc $EFB3AF
+.dc $EE3BEC
+.dc $E3B825
+.dc $DD49F4
+.dc $DA0F9A
+.dc $CD0874
+.dc $CCAA8C
+.dc $C26818
+.dc $B9C45F
+.dc $BAE722
+.dc $A7EC3D
+.dc $AD4BC8
+.dc $A16924
+.dc $8CCCCD
+.dc $000000
+; Frame 5 (SAWBRIGHT)
+.dc $000000
+.dc $733333
+.dc $507042
+.dc $5A83AA
+.dc $4888D2
+.dc $4AC9FB
+.dc $3D7891
+.dc $3C9076
+.dc $319325
+.dc $2ED932
+.dc $2558D9
+.dc $215BAF
+.dc $18F62A
+.dc $13FAC4
+.dc $0C7F5B
+.dc $06A78D
+.dc $000000
+.dc $F95873
+.dc $F380A5
+.dc $EC053C
+.dc $E709D6
+.dc $DEA451
+.dc $DAA727
+.dc $D126CE
+.dc $CE6CDB
+.dc $C36F8A
+.dc $C2876F
+.dc $B53605
+.dc $B7772E
+.dc $A57C56
+.dc $AF8FBE
+.dc $8CCCCD
+.dc $000000
+; Frame 6 (PULSE)
+.dc $000000
+.dc $6E6E2B
+.dc $733333
+.dc $6B8EEA
+.dc $67D809
+.dc $6BF6EF
+.dc $6EF5C1
+.dc $6BD896
+.dc $69037B
+.dc $6BD896
+.dc $6EF5C1
+.dc $6BF6EF
+.dc $67D809
+.dc $6B8EEA
+.dc $733333
+.dc $6E6E2B
+.dc $000000
+.dc $9191D5
+.dc $8CCCCD
+.dc $947116
+.dc $9827F7
+.dc $940911
+.dc $910A3F
+.dc $94276A
+.dc $96FC85
+.dc $94276A
+.dc $910A3F
+.dc $940911
+.dc $9827F7
+.dc $947116
+.dc $8CCCCD
+.dc $9191D5
+.dc $000000
+; Frame 7 (CLUSTER)
+.dc $EE7A85
+.dc $FEA071
+.dc $486D4C
+.dc $112445
+.dc $46F546
+.dc $BE8D77
+.dc $EE6776
+.dc $E38839
+.dc $04D915
+.dc $4D92D5
+.dc $363C5B
+.dc $FB38B2
+.dc $733333
+.dc $461220
+.dc $24AF0E
+.dc $2A8A00
+.dc $1E039E
+.dc $F5858C
+.dc $B63E45
+.dc $D1A92C
+.dc $029914
+.dc $C8BF4A
+.dc $D175AA
+.dc $A7C164
+.dc $D683C0
+.dc $0183DA
+.dc $01BEA0
+.dc $09A18F
+.dc $C92F91
+.dc $0DB518
+.dc $EB75AA
+.dc $CFBF94
+.dc $EE7A85
+
+COS_TABLE: ; 64 entries, cos(2*pi*i/128) for i=0..63 -- covers theta
+; 0..pi (CUR_FREQ 0..0.5, i.e. the full range up to Nyquist). Read
+; via COMPUTE_THETA; entry 0 (cos 0=1.0) is clamped to $7fffff --
+; Q23 cannot represent +1.0 exactly, see this file's own header note
+; ("The oscillator: recursive rotation, not a wavetable") for the real
+; bug this clamp fixes.
+.dc $7FFFFF
+.dc $7FD888
+.dc $7F6237
+.dc $7E9D56
+.dc $7D8A5F
+.dc $7C29FC
+.dc $7A7D05
+.dc $788484
+.dc $7641AF
+.dc $73B5EC
+.dc $70E2CC
+.dc $6DCA0D
+.dc $6A6D99
+.dc $66CF81
+.dc $62F202
+.dc $5ED77D
+.dc $5A827A
+.dc $55F5A5
+.dc $5133CD
+.dc $4C3FE0
+.dc $471CED
+.dc $41CE1E
+.dc $3C56BA
+.dc $36BA20
+.dc $30FBC5
+.dc $2B1F35
+.dc $25280C
+.dc $1F19F9
+.dc $18F8B8
+.dc $12C810
+.dc $0C8BD3
+.dc $0647D9
+.dc $000000
+.dc $F9B827
+.dc $F3742D
+.dc $ED37F0
+.dc $E70748
+.dc $E0E607
+.dc $DAD7F4
+.dc $D4E0CB
+.dc $CF043B
+.dc $C945E0
+.dc $C3A946
+.dc $BE31E2
+.dc $B8E313
+.dc $B3C020
+.dc $AECC33
+.dc $AA0A5B
+.dc $A57D86
+.dc $A12883
+.dc $9D0DFE
+.dc $99307F
+.dc $959267
+.dc $9235F3
+.dc $8F1D34
+.dc $8C4A14
+.dc $89BE51
+.dc $877B7C
+.dc $8582FB
+.dc $83D604
+.dc $8275A1
+.dc $8162AA
+.dc $809DC9
+.dc $802778
+
+SIN_TABLE: ; 64 entries, sin(2*pi*i/128) for i=0..63 -- same index as
+; COS_TABLE, read together by COMPUTE_THETA.
+.dc $000000
+.dc $0647D9
+.dc $0C8BD3
+.dc $12C810
+.dc $18F8B8
+.dc $1F19F9
+.dc $25280C
+.dc $2B1F35
+.dc $30FBC5
+.dc $36BA20
+.dc $3C56BA
+.dc $41CE1E
+.dc $471CED
+.dc $4C3FE0
+.dc $5133CD
+.dc $55F5A5
+.dc $5A827A
+.dc $5ED77D
+.dc $62F202
+.dc $66CF81
+.dc $6A6D99
+.dc $6DCA0D
+.dc $70E2CC
+.dc $73B5EC
+.dc $7641AF
+.dc $788484
+.dc $7A7D05
+.dc $7C29FC
+.dc $7D8A5F
+.dc $7E9D56
+.dc $7F6237
+.dc $7FD888
+.dc $7FFFFF
+.dc $7FD888
+.dc $7F6237
+.dc $7E9D56
+.dc $7D8A5F
+.dc $7C29FC
+.dc $7A7D05
+.dc $788484
+.dc $7641AF
+.dc $73B5EC
+.dc $70E2CC
+.dc $6DCA0D
+.dc $6A6D99
+.dc $66CF81
+.dc $62F202
+.dc $5ED77D
+.dc $5A827A
+.dc $55F5A5
+.dc $5133CD
+.dc $4C3FE0
+.dc $471CED
+.dc $41CE1E
+.dc $3C56BA
+.dc $36BA20
+.dc $30FBC5
+.dc $2B1F35
+.dc $25280C
+.dc $1F19F9
+.dc $18F8B8
+.dc $12C810
+.dc $0C8BD3
+.dc $0647D9
+
+INIT:
+        clr a
+        move a,y:(r6+$9)  ; OSC_X=0 (harmless -- TRIG seeds it properly)
+        move a,y:(r6+$a)  ; OSC_Y=0
+        move a,y:(r6+$b)  ; CUR_FREQ=0 (harmless -- TRIG sets it properly)
+        move a,y:(r6+$c)  ; HOP_COUNT=0
+        move a,y:(r6+$d)  ; HOP_REMAIN=0
+        move #>$5a5a5a,x0  ; REUSED: SYN-PX's own nonzero LFSR seed
+        move x0,y:(r6+$e)  ; RNG_STATE seeded
+        clr a
+        move a,y:(r6+$f)  ; ENV_PHASE=0
+        move a,y:(r6+$11) ; COS_THETA=0 (harmless -- TRIG sets it properly)
+        move a,y:(r6+$12) ; SIN_THETA=0
+        move #>$7fffff,x0  ; GAIN_RUN=full (NEW, 2026-11-12, ARPG redesign)
+        move x0,y:(r6+$10)
+        rts
+
+TRIG:
+        ; OSC_X/OSC_Y (Y+9/Y+10) are seeded further down, AFTER
+        ; COS_THETA/SIN_THETA are computed -- no need to zero them here
+        ; first, that would just be immediately overwritten.
+        clr a
+        move a,y:(r6+$c)  ; HOP_COUNT=0
+        move a,y:(r6+$f)  ; ENV_PHASE=0 -- the first segment (TRIG to
+                          ; the first hop) gets the envelope shape too,
+                          ; per user request, 2026-11-12.
+
+        ; CUR_STEP derivation, SECOND real fix this session (first fix's
+        ; high-word placement OVERCORRECTED -- confirmed by a second
+        ; listening test: "no sound at all," then "turning WAVE from
+        ; 100 to 101 I hear something but not when it's actually on
+        ; either value" -- a click on transition then silence is the
+        ; exact signature of a FROZEN phase index, not an aliased one.
+        ;
+        ; Root cause of the overcorrection: with CUR_STEP in the HIGH
+        ; word (x1) and x0 forced to 0, the index can only advance by
+        ; whole integer units of CUR_STEP per sample -- there is no
+        ; fractional accumulation. The smallest possible NONZERO step
+        ; already yields sample_rate/32 (roughly 1kHz), so anything
+        ; slower rounds to CUR_STEP=0 -- true silence, for most of
+        ; BASE's useful range. The original low-word placement (x0
+        ; holds CUR_STEP, carries into b1 as x0 overflows) was actually
+        ; architecturally RIGHT all along -- reverted back to it below
+        ; and in RENDER's per-sample loop. The real bug was always just
+        ; the SCALE, never the word placement.
+        ;
+        ; Rather than keep guessing at an arbitrary shift on the "pitch"
+        ; transform's raw output (whose exact numeric semantics this
+        ; project doesn't have documented), derive CUR_STEP with a
+        ; single Q23 multiply against a chosen max-step constant, fully
+        ; self-contained and understood:
+        ;   CUR_STEP = PITCH_raw * CUR_STEP_MAX
+        ; This assumes PITCH_raw shares the same raw numeric range as a
+        ; plain unipolar_q23 value (0..~$7fffff) -- not separately
+        ; confirmed in this project's own docs, but strongly implied by
+        ; both sine.asm56k and SYN-PX directly ADDING their own PTCH
+        ; parameter to a genuine unipolar_q23 SWEEP value, which only
+        ; makes sense if the two share a comparable scale. BASE itself
+        ; stays on the "pitch" transform (SYNRB.json) -- required by
+        ; the packer for any machine declaring "tonal": true, confirmed
+        ; via a real build error ("a tonal MDS machine requires a pitch
+        ; parameter") when this was briefly tried as unipolar_q23.
+        ; CUR_STEP_MAX = $700000 (~0.875 in Q23) chosen so the top of
+        ; BASE's range lands at roughly 440Hz assuming a ~32kHz sample
+        ; rate (CUR_STEP_full = f*32*2^24/rate -- this project doesn't
+        ; have the DSP's exact rate confirmed, so treat the absolute
+        ; Hz number as approximate; the RANGE and its smooth tracking
+        ; across the whole knob are what matter here, tune by ear).
+        ; CUR_STEP derivation: BASE*CUR_STEP_MAX, same multiply as
+        ; always. This floor check only guards the literal, structural
+        ; case of CUR_STEP=0 (silences the voice outright, same class of
+        ; bug as this session's very first "no sound at all" fix) --
+        ; SYNRB_HOP_APPLY's own fold (below) is what keeps CUR_STEP
+        ; bounded in [$050000,$780000] across every subsequent hop, so
+        ; this TRIG-time check only needs to catch a pathologically low
+        ; BASE setting landing below that range's own floor before the
+        ; fold logic ever gets a chance to run.
+        ; SECOND BUG FOUND 2026-11-14 (user report: "RAT1 and RAT2 were
+        ; both less than 12 o'clock -- should have gone down" but pitch
+        ; climbed instead): this floor check used $000010 -- a value so
+        ; tiny (~1.9e-6 of full scale) it only ever guarded against
+        ; literal zero, never against landing below the range
+        ; SYNRB_HOP_APPLY's own fold logic actually assumes ($050000,
+        ; per its own "half of the $050000 floor" comment at
+        ; HOP_FOLD_FLOOR_CHECK). Confirmed by direct calculation against
+        ; this project's real "pitch" transform (MdsTransform.cpp case 4,
+        ; an exponential 1625..538240 oscillator-increment range, NOT a
+        ; plain 0..$7fffff Q23 fraction as this file's own header note
+        ; already flagged as "not separately confirmed"): at BASE's
+        ; default raw=38, CUR_STEP*CUR_STEP_MAX lands around $01F000 --
+        ; comfortably past the OLD $000010 floor, but still well UNDER
+        ; the $028000 half-scale threshold SYNRB_HOP_APPLY checks. That
+        ; means the very FIRST hop's pre-shift product (CUR_STEP*ratio/2)
+        ; is already starting from a value too small to clear $028000
+        ; even after multiplying by a RATIO GREATER than 1 -- so the
+        ; fold-UP path (x4) fires regardless of whether the chosen ratio
+        ; was meant to push pitch up or down, for most of BASE's
+        ; practical range. Confirmed directly: a render with BASE at its
+        ; default shows CUR_STEP's own per-sample phase-table advance
+        ; rate sitting at roughly $019E00 -- under $028000 -- before any
+        ; hop has even run.
+        ;
+        ; FIRST ATTEMPT at this fix raised the floor to exactly $050000,
+        ; matching SYNRB_HOP_APPLY's own hard floor -- but that just
+        ; traded one bug for another, confirmed by a direct before/after-
+        ; hop measurement (table-entry crossing spacing, same technique
+        ; as the original bug's own confirmation): starting CUR_STEP
+        ; EXACTLY AT the floor means even a hop with ratio < 1 (meant to
+        ; go DOWN) still lands below $028000 pre-shift (e.g. $050000 *
+        ; RAT1's smallest ratio, 3/4, pre-shift-halved = ~$021000, still
+        ; under $028000) -- so the fold-UP safety net fired on that hop
+        ; too, same symptom, just shifted from "every hop" to "the first
+        ; hop specifically." Measured with RAT1=20 (ratio 5/6) and
+        ; RAT1=108 (a ratio > 1): BOTH showed the post-hop table-entry
+        ; spacing shrink (15-16 and 21-22 samples/entry respectively,
+        ; down from 25-26 before the hop) -- i.e. pitch rose in BOTH
+        ; cases, the down-ratio case included.
+        ;
+        ; SECOND ATTEMPT (same day) raised the floor further still, to
+        ; $0A0000 (2x the hard floor) -- fixed the ratio-direction bug
+        ; (confirmed: a down-ratio hop finally lengthened the table-entry
+        ; spacing, an up-ratio hop shortened it), but introduced a WORSE
+        ; regression, caught by the user listening directly and measuring
+        ; the result in Audacity (~40Hz, 4 cycles per 0.1s) rather than
+        ; trusting the earlier automated checks alone: BASE's own natural
+        ; range (computed straight from PITCH_raw*CUR_STEP_MAX, no floor
+        ; involved) only ever spans $0005... to $073... decimal (1421 to
+        ; 470960) across BASE's ENTIRE raw 0-127 -- i.e. EVERY possible
+        ; BASE setting already sits below $0A0000. Clamping to that floor
+        ; therefore didn't just protect the low end, it flattened BASE's
+        ; whole range to one single fixed frequency (~39Hz, exactly what
+        ; $0A0000 itself corresponds to) -- the knob stopped doing
+        ; anything at all. (Separately: the file's own older comment
+        ; above, "chosen so the top of BASE's range lands around 440Hz",
+        ; was ALREADY never true even before any of this -- BASE's
+        ; natural top, unclamped, is ~28Hz, not 440Hz. A real, separate,
+        ; pre-existing calibration gap, not something introduced this
+        ; session -- flagged here rather than silently left uncorrected,
+        ; but not fixed in this pass; see DESIGN.md.)
+        ;
+        ; REAL fix: don't clamp (or fold) BASE's own value at TRIG at
+        ; all -- per direct user instruction, subsonic frequencies at the
+        ; bottom of BASE's range are a wanted feature, not a bug to guard
+        ; against. The floor below is back to doing nothing but guard
+        ; the literal, structural case of CUR_STEP=0 (which can't
+        ; actually happen anyway -- PITCH_raw's own minimum, 1625, times
+        ; CUR_STEP_MAX always gives a comfortably nonzero result -- kept
+        ; anyway as cheap, honest defensive insurance, not a real fix for
+        ; anything). Accepted, explicit trade-off re: the ratio-direction
+        ; bug above: SYNRB_HOP_APPLY's own fold-up safety net can still
+        ; override a hop's chosen ratio direction specifically when
+        ; BASE's own value already sits close to its half-floor threshold
+        ; -- which, given BASE's natural range here, means low-to-mid
+        ; BASE settings specifically, not "every setting" like the
+        ; original bug, and not "no setting" like the regression above.
+        ; This is a real, known limitation at the low end, not silently
+        ; reintroduced -- revisit only if it's actually heard as a
+        ; problem; forcing it away by raising this floor again is exactly
+        ; what caused the regression this comment is explaining.
+        ; SUPERSEDED, 2026-11-14 (later the same day): the shift-based
+        ; "x16 the whole curve" fix above genuinely raised BASE's top to
+        ; ~449Hz and fixed "hard to get sound out of it" -- but a direct
+        ; follow-up question ("can't the waves be represented with maths
+        ; rather than samples?") led to replacing the oscillator itself
+        ; (see this file's header, "The oscillator: recursive rotation,
+        ; not a wavetable") and, with the 32-entry table's own aliasing
+        ; ceiling gone entirely, to also redoing BASE's calibration
+        ; properly: centre (raw=64) now lands exactly on 632.46Hz, the
+        ; GEOMETRIC centre of human hearing (20Hz-20kHz), by direct user
+        ; request, with raw=0/127 following that same exponential curve
+        ; out to ~34Hz/~11.25kHz. RECALIBRATED 2026-12-10: these targets
+        ; were originally hit assuming a 32kHz sample rate; GOTCHAS.md
+        ; later confirmed the real hardware rate is 44.1kHz, so
+        ; BASE_SCALE_M below is now scaled by 32000/44100 to hit the
+        ; SAME absolute Hz targets on the real, faster clock (CUR_FREQ
+        ; is cycles/sample -- a faster real clock needs a smaller
+        ; cycles/sample value for the same real-world Hz). Confirmed by
+        ; direct calculation across the whole range.
+        ;
+        ; A single Q23 constant CANNOT do this scale: the real factor
+        ; needed is tiny, which rounds to a lone Q23 integer far too
+        ; coarse -- confirmed by direct calculation to underflow to ZERO
+        ; across BASE's entire raw range if attempted alone.
+        ; Decomposed instead as (PITCH_raw * BASE_SCALE_M) >> 23 [the
+        ; mpy itself] then << 3 [an explicit compensating left-shift]:
+        ; BASE_SCALE_M (~0.497 in Q23) is a well-resolved constant, and
+        ; the compensating shift recovers the rest of the scale without
+        ; losing precision the way a single undersized constant would.
+        ; Verified by direct calculation across all 128 raw values
+        ; (zero duplicate/stuck outputs -- full resolution preserved),
+        ; not assumed.
+        move y:(r6+$1),x0    ; BASE (pitch transform output, PITCH_raw)
+        move #>$3F9D7F,y0    ; BASE_SCALE_M (recalibrated for real 44.1kHz)
+        mpy x0,y0,a
+        asl a                  ; x3: compensating shift (see above)
+        asl a
+        asl a
+        move a1,y:(r6+$b)        ; CUR_FREQ = freq_Hz/sample_rate (cycles/sample)
+
+        ; No floor check here at all, by explicit user request ("should
+        ; allow subsonic frequencies") -- see this file's header note on
+        ; CUR_FREQ for why removing the old floor-based "fix" was itself
+        ; the actual fix for a real regression. No ceiling check either:
+        ; BASE's own natural maximum (~11.25kHz, CUR_FREQ~0.2551 at the
+        ; real 44.1kHz rate, recalibrated 2026-12-10 -- was ~0.3516
+        ; against the old wrongly-assumed 32kHz) never approaches the
+        ; 0.5 (Nyquist) ceiling SYNRB_HOP_APPLY's own fold logic
+        ; polices -- confirmed by the same calculation above, not
+        ; assumed.
+COMPUTE_THETA_TRIG_JSR_REF:
+        jsr SYNRB_REFRESH_VOICES  ; derive COS_THETA/SIN_THETA (main)
+                                     ; AND COS_THETA2/SIN_THETA2 (the
+                                     ; WAVE voice) -- see "Un-shelving
+                                     ; WAVE" below.
+
+        ; Seed the oscillator at a clean zero-crossing, rising --
+        ; OSC_X=HEADROOM (not literal full scale), OSC_Y=0 means the
+        ; FIRST rotation step produces OSC_Y = OSC_X*sin(theta), i.e.
+        ; output starts at 0 and rises, same shape as a textbook
+        ; sin(omega*t) from t=0.
+        ;
+        ; REAL BUG, found 2026-11-14 via a direct ground-truth probe
+        ; (dumped raw OSC_Y before GAIN/ENV -- confirmed OSC_X stayed
+        ; clean throughout, isolating the fault to OSC_Y specifically):
+        ; seeding at literal full scale ($7fffff) leaves ZERO headroom
+        ; for the rotation's own arithmetic. The rotation identity
+        ; (new_x^2+new_y^2 = old_x^2+old_y^2, i.e. magnitude is
+        ; preserved) is only exact in REAL numbers -- in Q23 fixed
+        ; point, ordinary per-sample rounding can push the computed
+        ; magnitude a few PARTS-PER-MILLION over 1.0 on some samples
+        ; (confirmed by hand-calculating the exact glitch sample: old_x=
+        ; 16851/32767, old_y=28103/32767 with this frequency's own
+        ; cos/sin predicted new_y=1.0000026 -- just barely over 1.0).
+        ; With zero headroom, that microscopic overshoot wraps the
+        ; sign (two's-complement overflow), producing a massive,
+        ; audible single-sample spike -- exactly the glitch heard and
+        ; measured (a dead-wrong frequency reading at BASE=96 that
+        ; turned out to be a crude zero-crossing measurement tripping
+        ; over one real glitch, not multiple -- averaging over many
+        ; cycles elsewhere in the sweep agreed with target to within
+        ; 0.1Hz, which is what made this one case stand out as
+        ; suspicious enough to probe directly instead of dismissing it
+        ; as a measurement artifact like the OTHER sweep discrepancies
+        ; turned out to be).
+        ; FIXED: seed at $600000 (0.75) instead of $7fffff -- costs
+        ; nothing audible (GAIN/ENVELOPE already scale the output
+        ; downstream regardless). A 15-SECOND stress render at the
+        ; original glitch frequency (far longer than any realistic
+        ; drum-voice note) showed amplitude can drift slowly in EITHER
+        ; direction over time, not just decay -- at the previous
+        ; $700000 (0.875) headroom, max_abs crept up to 32117 (of
+        ; 32767) by second 15, leaving only ~2% margin left; $600000
+        ; gives roughly double that margin for the same realistic
+        ; drift rate. Still not a hard guarantee for an arbitrarily
+        ; long sustained note (this is headroom, not a renormalization
+        ; fix -- true periodic renormalization would need a sqrt/
+        ; reciprocal this DSP has no cheap way to do) -- fine for any
+        ; drum-voice-length note, revisit only if a genuinely
+        ; long-sustained use case is ever wanted.
+        move #>$600000,x0
+        move x0,y:(r6+$9)   ; OSC_X = full scale, minus headroom
+        clr a
+        move a,y:(r6+$a)     ; OSC_Y = 0
+        move x0,y:(r6+$16)   ; OSC2_X -- same headroom-safe seed, same
+        move a,y:(r6+$17)      ; reasoning (see OSC_X's own note above)
+
+        ; HOP_REMAIN = ARAT_TABLE[clamp(ARAT>>20, 0, 7)] -- table has
+        ; exactly 8 entries so >>20 (0-7) never actually needs clamping,
+        ; kept unclamped here deliberately (contrast with RAT1/RAT2/ARPG
+        ; below, whose table sizes are NOT powers of two and do need it).
+        move y:(r6+$6),a
+        asr #20,a,a
+        move a1,n0
+ARAT_TABLE_REF1:
+        move #>ARAT_TABLE,r0
+        lua (r0)+n0,r1
+        move p:(r1),x0
+        move x0,y:(r6+$d)
+
+        ; GAIN_RUN resets to full every TRIG (NEW, 2026-11-12, part of
+        ; the ARPG redesign below): a fresh note always starts audible,
+        ; regardless of how far the previous note's chain had decayed.
+        move #>$7fffff,x0
+        move x0,y:(r6+$10)
+        rts
+
+; Un-shelving WAVE: a second rotation, Lissajous-style loops (2026-12-10)
+; ------------------------------------------------------------------
+; WAVE was declared since BRIEF.md but never read -- the original plan
+; (a wavetable-frame scan) never got built before the oscillator itself
+; was replaced. This is a different mechanism entirely, from a direct
+; user question: a circle traced at constant angular rate and read out
+; as one coordinate is ALWAYS a pure sine, no matter how it's squashed
+; into an ellipse (scaling X/Y independently only changes amplitude,
+; not harmonic content). The mathematically correct way to get genuine
+; "loops" -- and a real timbral change -- is a Lissajous figure: run a
+; SECOND rotation at an integer multiple of the main frequency and
+; blend its own Y output in. A 1:1 ratio is a circle; 1:2 gives a
+; figure-eight (one loop); higher ratios give more loops -- and reading
+; out that blended Y literally ADDS A HARMONIC to the waveform, genuine
+; waveshape morphing, not a cosmetic relabelling.
+;
+; WAVE (unipolar_q23) does two things at once from the SAME dial value:
+;   - WAVE_raw>>20 (0-7, same power-of-two shortcut ARAT_TABLE already
+;     uses) picks a harmonic ratio 2..9 from WAVE_TABLE.
+;   - WAVE_raw itself (>>1, capped at ~0.5) is the blend weight -- so
+;     turning WAVE up makes the second voice BOTH a higher harmonic AND
+;     more present, which is what "progressively more loopy" means in
+;     practice. Capped at ~0.5 rather than ~1.0 deliberately: at full
+;     WAVE this still sounds like "fundamental plus a strong second
+;     voice", not "the second voice has replaced the fundamental".
+;
+; This reuses SYN-ST's own already-proven architecture wholesale (the
+; generic COMPUTE_THETA, a second OSC2_X/OSC2_Y rotation, loading both
+; voices' coefficients fresh every SAMPLE inside the per-sample loop --
+; this chip's 4 general data registers can't hold both voices' state
+; AND coefficients at once, same reasoning SYN-ST's own header already
+; documents) -- NOT re-derived from scratch. The one genuinely new
+; piece is deriving COS_THETA2/SIN_THETA2 from CUR_FREQ*ratio instead
+; of a fixed CUR_FREQ/2: a ratio up to 9x can push the shadow frequency
+; well past COMPUTE_THETA's own 64-entry table bounds (a real memory-
+; safety concern, not just a musical one, same as SYNRB_HOP_APPLY's
+; own ceiling-fold). WAVE_TABLE stores ratio/16 (max entry 9/16,
+; comfortably <1 in Q23); up to 4 subsequent doublings recover the true
+; ratio, stopping EARLY the moment a further doubling would reach the
+; same $3E0000-ish ceiling the main voice's own fold already respects
+; -- worked through by hand for the worst case (CUR_FREQ near its own
+; ~0.4846 ceiling, ratio=9): starts at CUR_FREQ*9/16~=0.2726, which
+; already exceeds the half-ceiling check, so ZERO doublings are
+; applied and 0.2726 is used directly -- exactly CUR_FREQ*9 folded down
+; 4 full octaves, safely under the ceiling, not a near-miss.
+;
+; CYCLE COST NOT YET MEASURED -- this file hasn't been re-certified
+; since this change (not requested yet; see DESIGN.md). SYN-ST's own
+; real measurement for an architecturally identical addition (one
+; extra per-sample rotation + per-sample coefficient reload) raised
+; its own MKI by ~1395 cycles, enough to push IT over the 3073 budget
+; -- the same order-of-magnitude increase should be expected here,
+; meaning this change likely needs a real trim before SYN-RB could be
+; called shippable again, not just re-certified as a formality.
+
+WAVE_TABLE:
+; 8 entries, harmonic ratio/16 (Q23) -- same "half/compensate with a
+; shift" idiom as RAT1/RAT2/GRP elsewhere in this project, just a
+; bigger divisor (16, not 2) since these ratios go up to 9x, not <2x.
+; Deliberately starts at 2 (every entry adds real loop/harmonic
+; character across WAVE's WHOLE range) rather than 1 (which would add
+; nothing distinguishable at the bottom of the dial).
+.dc $100000 ; ratio=2 (2/16=0.125)
+.dc $180000 ; ratio=3 (3/16=0.1875)
+.dc $200000 ; ratio=4 (4/16=0.25)
+.dc $280000 ; ratio=5 (5/16=0.3125)
+.dc $300000 ; ratio=6 (6/16=0.375)
+.dc $380000 ; ratio=7 (7/16=0.4375)
+.dc $400000 ; ratio=8 (8/16=0.5)
+.dc $480000 ; ratio=9 (9/16=0.5625)
+
+SYNRB_REFRESH_VOICES:
+        ; Computes COS_THETA/SIN_THETA (main voice, unchanged math) AND
+        ; COS_THETA2/SIN_THETA2 (the WAVE voice) via two calls to the
+        ; now-generic COMPUTE_THETA -- see "Un-shelving WAVE" above.
+        ; Assumes CUR_FREQ (y:(r6+$b)) already holds the finalized
+        ; frequency, called via jsr from both TRIG and
+        ; SYNRB_HOP_APPLY, exactly where the old direct
+        ; "jsr COMPUTE_THETA" calls used to be.
+
+        ; --- main voice: theta from CUR_FREQ directly ---
+        move y:(r6+$b),a
+        move a1,y:(r6+$13)      ; THETA_IN = CUR_FREQ
+REFRESH_VOICES_MAIN_JSR_REF:
+        jsr COMPUTE_THETA
+        move y:(r6+$14),x0
+        move x0,y:(r6+$11)        ; COS_THETA = THETA_OUT_COS
+        move y:(r6+$15),x0
+        move x0,y:(r6+$12)          ; SIN_THETA = THETA_OUT_SIN
+
+        ; --- WAVE voice: theta from CUR_FREQ * WAVE's chosen harmonic
+        ; ratio, fold-recovered (see "Un-shelving WAVE" above) ---
+        move y:(r6+$7),a
+        asr #20,a,a
+        move a1,n0
+WAVE_TABLE_REF:
+        move #>WAVE_TABLE,r0
+        lua (r0)+n0,r1
+        move p:(r1),x0           ; x0 = ratio/16 for this WAVE position
+        move y:(r6+$b),y0          ; y0 = CUR_FREQ
+        mpy x0,y0,a                 ; a1 = CUR_FREQ*ratio/16 (pre-shift)
+        cmp #>$1F0000,a
+WAVE_FOLD1_JGE_REF:
+        jge WAVE_FOLD_DONE
+        asl a
+        cmp #>$1F0000,a
+WAVE_FOLD2_JGE_REF:
+        jge WAVE_FOLD_DONE
+        asl a
+        cmp #>$1F0000,a
+WAVE_FOLD3_JGE_REF:
+        jge WAVE_FOLD_DONE
+        asl a
+        cmp #>$1F0000,a
+WAVE_FOLD4_JGE_REF:
+        jge WAVE_FOLD_DONE
+        asl a
+WAVE_FOLD_DONE:
+        move a1,y:(r6+$13)         ; THETA_IN = folded shadow frequency
+REFRESH_VOICES_WAVE_JSR_REF:
+        jsr COMPUTE_THETA
+        move y:(r6+$14),x0
+        move x0,y:(r6+$18)        ; COS_THETA2 = THETA_OUT_COS
+        move y:(r6+$15),x0
+        move x0,y:(r6+$19)          ; SIN_THETA2 = THETA_OUT_SIN
+        rts
+
+COMPUTE_THETA:
+        ; GENERALIZED, 2026-12-10 ("Un-shelving WAVE" above) -- same
+        ; generalization SYN-ST already proved for its own Shepard
+        ; shadow voice, reused here rather than re-derived: input is
+        ; now THETA_IN (y:(r6+$13)), a frequency ANY caller places
+        ; there (main voice's CUR_FREQ directly, or the WAVE voice's
+        ; own fold-recovered CUR_FREQ*ratio), always kept under this
+        ; routine's own $3E0000-ish ceiling by the caller before jsr
+        ; (SYNRB_HOP_APPLY's fold for the main voice, SYNRB_REFRESH_
+        ; VOICES' own fold-recovery cascade for the WAVE voice) --
+        ; output is THETA_OUT_COS/THETA_OUT_SIN (y:(r6+$14)/y:(r6+$15)),
+        ; which the caller copies into whichever real COS_THETA/
+        ; SIN_THETA pair it actually asked for. Called via jsr only
+        ; from SYNRB_REFRESH_VOICES now (twice, once per voice) -- see
+        ; this file's header, "The oscillator: recursive rotation, not
+        ; a wavetable", for the full derivation and why this is an
+        ; EXACT angle-addition, not a linear interpolation of the
+        ; table.
+        ;
+        ; index = CUR_FREQ >> 16 (same ">>16 recovers a coarse index"
+        ; idiom used elsewhere in this file, e.g. BASE/ARAT) selects the
+        ; nearest COS_TABLE/SIN_TABLE entry AT OR BELOW the true angle;
+        ; the remaining low 16 bits give the residual angle dtheta (at
+        ; most one table step, 2*pi/128 =~ 0.049 rad), corrected for via
+        ; a short Taylor series (cd=1-dtheta^2/2, sd=dtheta -- the cubic
+        ; term in sd is small enough to drop, verified by direct
+        ; simulation to make no measurable difference) combined with
+        ; the EXACT trig angle-addition identity.
+        move y:(r6+$13),a      ; a1 = THETA_IN
+        move a1,n0                ; n0 = stash full value for the index
+                                     ; step further down
+        and #>$00ffff,a              ; a1 = low 16 bits only (frac_bits,
+                                        ; still in their original low
+                                        ; position)
+        asl a                          ; renormalize Q16->Q23: x7
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        move a1,x0                       ; x0 = frac_of_pos, Q23
+        move #>$06487F,y0                   ; STEP_Q23 (2*pi/128)
+        mpy x0,y0,a                            ; a1 = dtheta
+        move a1,x1                               ; x1 = dtheta (this IS
+                                                     ; sd -- cubic term
+                                                     ; dropped, see above)
+        move a1,y1                                 ; y1 = dtheta (second
+                                                       ; copy, for squaring)
+        mpy x1,y1,a                                   ; a1 = dtheta^2
+        asr #1,a,a                                       ; a1 = dtheta^2/2
+        move a1,x0                                         ; x0 =
+                                                               ; dtheta^2/2
+        move #>$7fffff,a                                     ; a1 =~ 1.0
+        sub x0,a                                               ; a1 = cd =
+                                                                  ; 1-dtheta^2/2
+        move a1,y0                                               ; y0 = cd
+
+        move n0,a                                                  ; a1 =
+                                                                       ; full
+                                                                       ; CUR_FREQ
+        asr #16,a,a                                                  ; a1 =
+                                                                         ; index
+        move a1,n0                                                     ; n0 =
+                                                                           ; index
+COS_TABLE_REF:
+        move #>COS_TABLE,r0
+        lua (r0)+n0,r1
+        move p:(r1),x0           ; x0 = c0
+SIN_TABLE_REF:
+        move #>SIN_TABLE,r0
+        lua (r0)+n0,r1
+        move p:(r1),y1            ; y1 = s0
+
+        ; new_cos = c0*cd - s0*sd ; new_sin = s0*cd + c0*sd
+        ; (x0=c0, x1=sd, y0=cd, y1=s0 -- all four held simultaneously;
+        ; nothing is overwritten until both products for each result
+        ; have already been taken)
+        mpy x0,y0,a                 ; a1 = c0*cd
+        mpy y1,x1,b                   ; b1 = s0*sd
+        sub b,a                         ; a1 = c0*cd - s0*sd = new_cos
+        move a1,y:(r6+$14)                 ; store THETA_OUT_COS
+
+        mpy y1,y0,a                           ; a1 = s0*cd
+        mpy x0,x1,b                             ; b1 = c0*sd
+        add b,a                                   ; a1 = s0*cd + c0*sd
+                                                     ; = new_sin
+        move a1,y:(r6+$15)                           ; store THETA_OUT_SIN
+        rts
+
+RENDER:
+        ; ---- once per block, UNCONDITIONALLY (every block, not just
+        ; hop-attempt blocks): advance ENV_PHASE by 1/ARAT's period,
+        ; via the precomputed ARAT_RECIP_TABLE (no runtime division --
+        ; this DSP has none). Clamped so it can never exceed Q23's
+        ; representable range (would otherwise overflow into a
+        ; negative-looking value near/at the end of a long segment,
+        ; the same class of bug CUR_STEP's own clamp already guards
+        ; against -- NEW, 2026-11-12, as part of the ENVC feature).
+        move y:(r6+$6),a      ; ARAT raw
+        asr #20,a,a             ; a1 = ARAT index (0-7)
+        move a1,n0
+ENV_RECIP_REF:
+        move #>ARAT_RECIP_TABLE,r0
+        lua (r0)+n0,r1
+        move p:(r1),x0            ; x0 = 1/period (Q23)
+        move y:(r6+$f),a            ; ENV_PHASE
+        add x0,a
+        ; FIXED 2026-11-12, user report "major click at the beginning of
+        ; each HOP when env is far to the right": the clamp used to be
+        ; `cmp #>$7fffff,a / jle` -- a SIGNED compare. Both operands here
+        ; are always in [0,~1), so the only way this sum exceeds $7fffff
+        ; is by wrapping past the 24-bit sign boundary into a large
+        ; NEGATIVE two's-complement value -- and a signed compare always
+        ; judges a negative value "<= $7fffff", so the clamp never fired
+        ; on the exact overflow case its own comment said it was guarding
+        ; against. Every ARAT period long enough for ENV_PHASE to reach
+        ; ~1.0 before the next hop (i.e. almost every real hop) hit this:
+        ; ENV_PHASE went hugely negative right at the hop boundary, which
+        ; fed straight into the SAME-block ENVELOPE recompute. The
+        ; DECAY_ONLY region's single multiply/subtract barely showed it;
+        ; the attack+decay blend region (ENVC far right, several
+        ; phase-dependent terms) amplified the corrupted value into a
+        ; wild swing -- the "major click", specifically when ENVC is far
+        ; right. Fixed by checking the sign bit directly (`cmp #>0,a` /
+        ; `jge`): any negative result after adding two known-nonnegative
+        ; values IS the overflow, full stop -- no magnitude check needed.
+        cmp #>0,a
+ENV_PHASE_CLAMP_REF:
+        jge ENV_PHASE_OK
+        move #>$7fffff,a1
+ENV_PHASE_OK:
+        move a1,y:(r6+$f)
+
+        ; ---- once per block: bounce-chain hop state machine ----
+        ; CONFIRMED ROOT CAUSE (found this session, by direct bisection):
+        ; every branch-to-a-label in this toolchain -- "bne"/"ble"/"bge"/
+        ; "bra"/"bcc" included, not just "move #>LABEL,rX" -- is a 2-word
+        ; instruction embedding an ABSOLUTE address, needing its own
+        ; relocation entry exactly like a table-address load. Using the
+        ; short-branch mnemonics WITHOUT a relocation for each one was
+        ; the actual bug behind every "control flow left the program"
+        ; failure in this file. Fixed by using the "j??" forms
+        ; consistently (proven correct once relocated) and giving every
+        ; single one its own "_REF" label + JSON relocation entry.
+        move y:(r6+$d),a   ; HOP_REMAIN
+        move #>-1,x0
+        add x0,a
+        move a1,y:(r6+$d)
+        tst a
+HOP_REMAIN_JNE_REF:
+        jne SYNRB_HOP_DONE  ; still counting down -- nothing else to do
+
+        ; HOP_REMAIN just reached zero -- reload the period regardless
+        ; of whether a hop actually fires below (DESIGN.md Sec 4: reload
+        ; either way, cheaper than a separate "chain is done" flag).
+        move y:(r6+$6),a
+        asr #20,a,a
+        move a1,n0
+ARAT_TABLE_REF2:
+        move #>ARAT_TABLE,r0
+        lua (r0)+n0,r1
+        move p:(r1),x0
+        move x0,y:(r6+$d)
+
+        ; ARPG no longer gates WHETHER a hop happens -- REDESIGNED AGAIN
+        ; (user request, 2026-11-12: "ARPG should progressively reduce
+        ; the volume of each hop instead"). The chain now always hops,
+        ; forever, at ARAT's cadence (same as the old "ARPG=127=
+        ; unlimited" case, now simply the ONLY case) -- see GAIN_RUN's
+        ; compounding decay in SYNRB_HOP_APPLY below for what ARPG
+        ; actually controls now.
+
+        ; PROB pick: p(RAT1) = (ONE_Q23 - PROB) >> 1 -- same bipolar
+        ; shape as NFX-BO's RVRS (re-derived, not copied byte-for-byte --
+        ; re-verify against NFXBO.asm56k directly before trusting the
+        ; exact shift/constant, see header note).
+        move #>$7fffff,a
+        move y:(r6+$4),x0  ; PROB
+        sub x0,a
+        asr #1,a,a
+        move a1,n5          ; n5 = p(RAT1) threshold
+
+        ; advance LFSR (FIXED 2026-11-12, user report "the probability
+        ; sounds a bit broken"): this used to be a SINGLE lsl/eor step
+        ; per draw (copied from SYN-PX's noise oscillator, which only
+        ; needs ONE bit per sample since it's drawn 32x/block anyway).
+        ; Used as a one-shot PROB pick here, a single-bit advance barely
+        ; mixes the state between draws -- consecutive hops see strongly
+        ; correlated "random" values, not a well-mixed stream. Unrolled
+        ; to NFX-BO's own proven 8-step form (NFXBO.asm56k RVRS_DRAW),
+        ; using NFX-BO's `bcc <label` short-relative branch form so none
+        ; of these 8 branches need their own JSON relocation entry
+        ; (confirmed working there) -- the project's "every branch needs
+        ; a relocation" finding (DESIGN.md Sec 0) is specifically about
+        ; the ABSOLUTE 2-word branch forms (jcc/jeq/jmp/bra); `<label`
+        ; forces the cheaper PC-relative 1-word encoding instead.
+        move y:(r6+$e),a
+        lsl a
+        bcc <SYNRB_RNG_K1
+        eor #>$c20001,a
+SYNRB_RNG_K1:
+        lsl a
+        bcc <SYNRB_RNG_K2
+        eor #>$c20001,a
+SYNRB_RNG_K2:
+        lsl a
+        bcc <SYNRB_RNG_K3
+        eor #>$c20001,a
+SYNRB_RNG_K3:
+        lsl a
+        bcc <SYNRB_RNG_K4
+        eor #>$c20001,a
+SYNRB_RNG_K4:
+        lsl a
+        bcc <SYNRB_RNG_K5
+        eor #>$c20001,a
+SYNRB_RNG_K5:
+        lsl a
+        bcc <SYNRB_RNG_K6
+        eor #>$c20001,a
+SYNRB_RNG_K6:
+        lsl a
+        bcc <SYNRB_RNG_K7
+        eor #>$c20001,a
+SYNRB_RNG_K7:
+        lsl a
+        bcc <SYNRB_RNG_K8
+        eor #>$c20001,a
+SYNRB_RNG_K8:
+        move a1,y:(r6+$e)
+        and #>$7fffff,a      ; masked-unipolar draw
+        move a1,x0
+
+        move n5,a
+        cmp x0,a
+PICK_JGE_REF:
+        jge SYNRB_USE_RAT1
+
+        ; --- use RAT2: RECENTERED (user request, 2026-11-12: "0 is at
+        ; 12 o'clock" -- unison should sit at the knob's physical
+        ; middle, not wherever a raw shift+clamp happened to land it).
+        ; Two-step lookup: raw (recovered via >>17 + 64 -- see header
+        ; note on the bipolar_q23 switch below) -> RAT2_IDX_TABLE[raw]
+        ; (precomputed offline so raw=64 lands exactly on the unison
+        ; entry, index 3 of 7) -> RAT2_TABLE[that index] (the ratio).
+        move y:(r6+$3),a
+        asr #17,a,a          ; a1 = signed, ~-64..+63 (bipolar_q23 is
+                              ; a signed range, needing one more shift
+                              ; bit than unipolar's own >>16 to land in
+                              ; the same-WIDTH -64..+63 window)
+        move #>64,x0
+        add x0,a                ; a1 = recentered into 0..127 (unchanged
+                                   ; from the original unipolar recovery
+                                   ; at the three checked boundaries:
+                                   ; raw=0/64/127 all land on the exact
+                                   ; same index as before -- see the
+                                   ; user-facing explanation of why this
+                                   ; needed changing at all: RAT1/RAT2
+                                   ; were left on "unipolar_q23" even
+                                   ; after being recentered, so the
+                                   ; Machinedrum's own display didn't
+                                   ; show them as the centered dials
+                                   ; they actually are. Fixed here AND
+                                   ; in SYNRB.json.
+        move a1,n0
+RAT2_IDX_REF:
+        move #>RAT2_IDX_TABLE,r0
+        lua (r0)+n0,r1
+        move p:(r1),x0        ; x0 = recentered index (0-6)
+        move x0,n0
+RAT2_TABLE_REF:
+        move #>RAT2_TABLE,r0
+        lua (r0)+n0,r1
+        move p:(r1),x0        ; x0 = HALF_RATIO (Q23, see SYNRB_HOP_APPLY)
+APPLY_JMP_REF:
+        jmp SYNRB_HOP_APPLY
+
+SYNRB_USE_RAT1:
+        ; --- use RAT1: RECENTERED, same two-step scheme as RAT2 above
+        ; (raw=64 lands exactly on index 6 of 13, the unison entry).
+        ; >>17 + 64, not >>16 -- see RAT2's own comment above for why
+        ; (bipolar_q23's signed range needs the extra shift bit). ---
+        move y:(r6+$2),a
+        asr #17,a,a
+        move #>64,x0
+        add x0,a
+        move a1,n0
+RAT1_IDX_REF:
+        move #>RAT1_IDX_TABLE,r0
+        lua (r0)+n0,r1
+        move p:(r1),x0        ; x0 = recentered index (0-12)
+        move x0,n0
+RAT1_TABLE_REF:
+        move #>RAT1_TABLE,r0
+        lua (r0)+n0,r1
+        move p:(r1),x0        ; x0 = HALF_RATIO (Q23, see SYNRB_HOP_APPLY)
+
+SYNRB_HOP_APPLY:
+        ; REWORKED, 2026-11-14 (recursive-oscillator rewrite -- see this
+        ; file's header, "The oscillator: recursive rotation, not a
+        ; wavetable"). CUR_FREQ is no longer a wavetable phase-step
+        ; bounded in [$050000,$780000] -- it's a plain "cycles per
+        ; sample" fraction, and the only HARD limit is Nyquist (0.5):
+        ; above that, index = CUR_FREQ>>16 in COMPUTE_THETA would run
+        ; past COS_TABLE/SIN_TABLE's own 64 entries (table overrun, not
+        ; just a musical wraparound -- a real memory-safety concern this
+        ; time, not only an audible one). Ceiling-fold kept, same
+        ; overflow-safe shape as before (inspect the pre-shift half-
+        ; scale product BEFORE applying the compensating shift, so a
+        ; genuinely small value can never be confused with one that
+        ; already wrapped past the sign boundary -- the ENV_PHASE bug
+        ; class, Sec 4a). Floor-fold REMOVED entirely -- no longer
+        ; needed now that TRIG's own floor-clamp is also gone (per
+        ; explicit user direction, "should allow subsonic frequencies"):
+        ; a down-ratio chain can shrink CUR_FREQ indefinitely without
+        ; ever being forced back up, the same "don't claw back the low
+        ; end" principle applied consistently in both places now.
+        move y:(r6+$b),y0      ; CUR_FREQ (old)
+        mpy x0,y0,a            ; a1 = CUR_FREQ*ratio/2 -- a true Q23
+                                 ; product, provably never overflows
+        cmp #>$1F0000,a          ; half of $3E0000 (~0.484 cycles/sample,
+                                   ; comfortable margin under Nyquist's
+                                   ; 0.5 -- the hard ceiling COMPUTE_THETA
+                                   ; needs, not an arbitrary musical one)
+HOP_CEIL_JLE_REF:
+        jle HOP_FOLD_NORMAL
+        ; at/above ceiling pre-shift: store the HALF-scale value AS IS
+        ; (skip the normal compensating shift entirely) -- exactly
+        ; "half of what full-scale would have been", the fold-down.
+        move a1,y:(r6+$b)
+HOP_FOLD_CEIL_JMP_REF:
+        jmp SYNRB_HOP_FOLD_DONE
+HOP_FOLD_NORMAL:
+        asl a                       ; normal compensation -- a1 now
+                                       ; guaranteed under the $3E0000
+                                       ; ceiling, no overflow possible.
+        move a1,y:(r6+$b)
+SYNRB_HOP_FOLD_DONE:
+COMPUTE_THETA_HOP_JSR_REF:
+        jsr SYNRB_REFRESH_VOICES       ; recompute COS_THETA/SIN_THETA
+                                          ; (main) AND COS_THETA2/
+                                          ; SIN_THETA2 (WAVE voice) for
+                                          ; the new CUR_FREQ -- OSC_X/
+                                          ; OSC_Y/OSC2_X/OSC2_Y are NOT
+                                          ; touched, so both rotations
+                                          ; continue exactly where they
+                                          ; were: phase stays continuous
+                                          ; across the hop, no
+                                          ; discontinuity at all.
+
+        move y:(r6+$c),a
+        move #>1,x0
+        add x0,a
+        move a1,y:(r6+$c)   ; HOP_COUNT+1
+
+        ; ENV_PHASE resets to 0 on every ACTUAL hop (not just every
+        ; attempt) -- NEW, 2026-11-12, part of the ENVC feature: each
+        ; hop restarts its own envelope cycle.
+        clr a
+        move a,y:(r6+$f)
+
+        ; GAIN_RUN compounding per-hop decay REMOVED, 2026-12-10 (user
+        ; request: "ARPG is probably redundant -- we have an envelope
+        ; per track outside the machine"). GAIN_RUN now simply stays at
+        ; the full scale it's reset to every TRIG -- no per-hop decay
+        ; at all, amplitude shaping left entirely to the Machinedrum's
+        ; own per-track AHD envelope. ARPG's own param slot (Y+5) is
+        ; now unused/shelved -- declared in SYNRB.json, no longer read
+        ; anywhere, same discipline WAVE's own slot used to follow
+        ; before THIS session un-shelved it.
+
+SYNRB_HOP_DONE:
+        ; No table pointer setup here any more (2026-11-14) -- the
+        ; recursive oscillator (see this file's header) doesn't read
+        ; WAVETABLE at all, only COS_TABLE/SIN_TABLE inside
+        ; COMPUTE_THETA, and those are addressed fresh there each time
+        ; they're needed, not held in a register across the block.
+        ; WAVE itself was un-shelved 2026-12-10 -- see "Un-shelving
+        ; WAVE" above, it's a second rotation now, not a wavetable scan.
+        ; The original WAVETABLE/FRAME_OFFSET_TABLE data is still left
+        ; in place, unused, for whenever a true wavetable-scan feature
+        ; is wanted again.
+
+        ; GAIN: just the persistent GAIN_RUN state (held at full scale
+        ; always, since ARPG's own compounding decay was removed
+        ; 2026-12-10 -- see SYNRB_HOP_APPLY's own note above). Read
+        ; once per block and applied as a single extra Q23 multiply at
+        ; the very end of the per-sample loop, same as before.
+        move y:(r6+$10),x0
+        move x0,n6
+
+        ; ---- ENVELOPE: per-hop attack/decay shape from ENVC and
+        ; ENV_PHASE (NEW, 2026-11-12, user request: "at 0 no envelope,
+        ; 0-63 progressively more decay, 63-127 progressively more
+        ; attack+decay"). FIRST DRAFT -- the math below is carefully
+        ; derived but NOT independently verified beyond building/
+        ; certifying cleanly; treat the exact shape/feel as needing
+        ; real listening before trusting it, same as every other
+        ; "first pass" constant in this file.
+        ;
+        ; Two regions, split at the Q23 midpoint ($400000, raw~63.5):
+        ;  - ENVC <= midpoint: pure decay. depth = ENVC*2 (0 at raw=0,
+        ;    ~1.0 at raw=63). envelope = 1 - ENV_PHASE*depth (flat at
+        ;    depth=0, a straight ramp-to-silence at depth=1).
+        ;  - ENVC > midpoint: attack+decay (triangle) blended in.
+        ;    depth = (ENVC-midpoint)*2 (0 at raw=64, ~1.0 at raw=127).
+        ;    The triangle peaks at a FIXED point (ENV_PHASE=0.5), not a
+        ;    knob-dependent one -- this DSP has no divide hardware, so
+        ;    avoiding a runtime reciprocal for every possible ENVC
+        ;    value was a deliberate simplification, not an oversight.
+        ;    envelope = (1-depth)*(1-phase) + depth*triangle --
+        ;    continuous with the decay-only case at depth=0.
+        move y:(r6+$8),a       ; ENVC
+        cmp #>$400000,a
+ENV_REGION_JLE_REF:
+        jle ENV_DECAY_ONLY
+
+        ; --- region B: attack+decay triangle blend ---
+        move #>$400000,x0
+        sub x0,a
+        asl a                     ; a1 = attack depth (0..~1)
+        cmp #>$7fffff,a
+ENV_DEPTH_CLAMP_REF:
+        jle ENV_DEPTH_OK
+        move #>$7fffff,a1
+ENV_DEPTH_OK:
+        move a1,n1                 ; n1 = attack depth
+
+        move y:(r6+$f),a              ; ENV_PHASE
+        cmp #>$400000,a
+ENV_TRI_JLE_REF:
+        jle ENV_TRI_RISING
+        move a1,x0
+        move #>$7fffff,a
+        sub x0,a
+        asl a                            ; a1 = falling half: (1-phase)*2
+ENV_TRI_JMP_REF:
+        jmp ENV_TRI_DONE
+ENV_TRI_RISING:
+        asl a                              ; a1 = rising half: phase*2
+ENV_TRI_DONE:
+        move a1,n2                          ; n2 = triangle value
+
+        ; envelope = (1-phase)*(1-depth) + depth*triangle
+        move #>$7fffff,a
+        move y:(r6+$f),x0
+        sub x0,a
+        move a1,n3                ; n3 = (1-phase)
+        move #>$7fffff,a
+        move n1,x0
+        sub x0,a
+        move a1,n4                ; n4 = (1-depth) -- safe to reuse n4
+                                    ; here: the per-sample loop below
+                                    ; overwrites it fresh every sample,
+                                    ; this value never needs to survive
+                                    ; that far.
+        move n3,x0
+        move n4,y0
+        mpy x0,y0,a                   ; a1 = (1-phase)*(1-depth)
+        move a1,n3                      ; stash partial sum
+        move n1,x0
+        move n2,y0
+        mpy x0,y0,a                       ; a1 = depth*triangle
+        move n3,x0
+        add x0,a                           ; a1 = full envelope (region B)
+        move a1,n5
+ENV_DONE_JMP_REF:
+        jmp ENV_DONE
+
+ENV_DECAY_ONLY:
+        ; --- region A: pure decay ---
+        move y:(r6+$8),a            ; ENVC
+        asl a                          ; a1 = decay depth (0..~1)
+        cmp #>$7fffff,a
+ENV_DECAYDEPTH_CLAMP_REF:
+        jle ENV_DECAYDEPTH_OK
+        move #>$7fffff,a1
+ENV_DECAYDEPTH_OK:
+        move a1,x0                       ; x0 = decay depth
+        move y:(r6+$f),y0                  ; y0 = ENV_PHASE
+        mpy x0,y0,a                          ; a1 = phase*depth
+        move a1,x0
+        move #>$7fffff,a
+        sub x0,a                               ; a1 = 1 - phase*depth
+        move a1,n5                               ; n5 = full envelope (region A)
+
+ENV_DONE:
+        ; Combine GAIN(n6) and ENVELOPE(n5) into ONE per-block value
+        ; (NEW, 2026-11-12, part of closing the Shepard-tone rewrite's
+        ; cycle overshoot -- MK1 was 3159 vs a 3073 ceiling after
+        ; trimming both voices to nearest-sample reads; this alone
+        ; saves 3 instructions/sample, ~96 cycles/block, by doing ONE
+        ; multiply per sample instead of two). Both were already
+        ; computed once per block, never per-sample, so folding them
+        ; together here costs nothing extra overall.
+        move n6,x0
+        move n5,y0
+        mpy x0,y0,a
+        move a1,n6
+
+        ; ---- recursive (coupled-form) oscillator, 2026-11-14 -- see
+        ; this file's header, "The oscillator: recursive rotation, not
+        ; a wavetable", for the full derivation. A SECOND rotation (the
+        ; WAVE voice, 2026-12-10, see "Un-shelving WAVE") now runs
+        ; alongside it every sample, blended in by WAVE's own weight.
+        ;
+        ; UNLIKE the single-voice design this extends, COS_THETA/
+        ; SIN_THETA/COS_THETA2/SIN_THETA2 are now reloaded EVERY SAMPLE
+        ; inside the loop (not once per block before it): x1/y1 are
+        ; needed for BOTH voices' coefficients at different points
+        ; within the same sample, and this chip has only 4 general
+        ; data registers (x0/x1/y0/y1) total -- no room to hold both
+        ; voices' coefficients simultaneously alongside both voices'
+        ; own old (x,y) state. Same reasoning, same proven pattern,
+        ; SYN-ST's own Shepard-tone shadow voice already uses.
+        ;
+        ; WAVE (n7) IS still loaded once per block here, same "compute/
+        ; load once per block" discipline as GAIN/ENVELOPE -- it only
+        ; changes when the dial itself moves, not per-sample or even
+        ; per-hop. Capped at ~0.5 (>>1) rather than the full 0..1 range
+        ; -- see "Un-shelving WAVE" for why (stays "fundamental plus a
+        ; strong second voice", never "second voice has replaced the
+        ; fundamental", even at WAVE's maximum).
+        move y:(r6+$7),a
+        asr #1,a,a
+        move a1,n7               ; n7 = WAVE's blend weight (held for
+                                    ; the block), capped at ~0.5
+
+SYNRB_SAMPLE_LOOP:
+        do #$20,SYNRB_SAMPLE_END
+        ; --- main voice: new_x = old_x*cos - old_y*sin,
+        ;                 new_y = old_x*sin + old_y*cos ---
+        move y:(r6+$9),x0       ; x0 = old OSC_X
+        move y:(r6+$a),y0       ; y0 = old OSC_Y
+        move y:(r6+$11),x1       ; x1 = COS_THETA
+        move y:(r6+$12),y1       ; y1 = SIN_THETA
+
+        mpy x0,x1,a                ; a1 = old_x*cos
+        mpy y0,y1,b                  ; b1 = old_y*sin
+        sub b,a                        ; a1 = new_x
+        move a1,n4                       ; n4 = new_x, stashed
+
+        mpy x0,y1,a                        ; a1 = old_x*sin
+        mpy y0,x1,b                          ; b1 = old_y*cos
+        add b,a                               ; a1 = new_y = main_sample
+
+        move n4,y:(r6+$9)                        ; store new OSC_X
+        move a1,y:(r6+$a)                          ; store new OSC_Y
+        move a1,n5                                   ; n5 = main_sample,
+                                                          ; stashed for the
+                                                          ; blend below
+
+        ; --- WAVE voice: same rotation, its own state/coefficients
+        ; (x0/x1/y0/y1 freely reused -- main's own old values are
+        ; already consumed above, and its coefficients get reloaded
+        ; fresh next sample regardless) ---
+        move y:(r6+$16),x0       ; x0 = old OSC2_X
+        move y:(r6+$17),y0       ; y0 = old OSC2_Y
+        move y:(r6+$18),x1       ; x1 = COS_THETA2
+        move y:(r6+$19),y1       ; y1 = SIN_THETA2
+
+        mpy x0,x1,a
+        mpy y0,y1,b
+        sub b,a
+        move a1,n4                ; n4 = new OSC2_X, stashed
+
+        mpy x0,y1,a
+        mpy y0,x1,b
+        add b,a                     ; a1 = new OSC2_Y = wave_sample
+
+        move n4,y:(r6+$16)            ; store new OSC2_X
+        move a1,y:(r6+$17)              ; store new OSC2_Y
+
+        ; --- blend: combined = main + weight*(wave-main) -- same sub/
+        ; mac-style lerp idiom used elsewhere in this file for envelope
+        ; blending. a1 currently holds wave_sample. ---
+        move n5,x0                ; x0 = main_sample
+        sub x0,a                    ; a1 = wave_sample - main_sample
+        move a1,y0                    ; y0 = delta
+        move n7,x0                      ; x0 = WAVE's blend weight
+        mpy x0,y0,a                        ; a1 = weight*delta
+        move n5,x0                            ; x0 = main_sample (reload)
+        add x0,a                                ; a1 = combined sample
+
+        ; apply GAIN*ENVELOPE combined (n6 -- see ENV_DONE above)
+        move a1,x0
+        move n6,y0
+        mpy x0,y0,a
+
+        move a1,y:(r7)+
+SYNRB_SAMPLE_END:
+        rts
